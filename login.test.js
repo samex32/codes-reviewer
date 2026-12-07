@@ -1,4 +1,4 @@
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const bcrypt = require('bcrypt');
 const { createApp } = require('./login');
@@ -37,12 +37,17 @@ describe('POST /login', () => {
     });
   });
 
+  beforeEach(() => {
+    mockDb.shouldFail = false;
+    mockDb.lastQuery = null;
+    mockDb.lastParams = null;
+  });
+
   after(() => {
     server.close();
   });
 
   it('returns 200 and user profile without password_hash on valid credentials', async () => {
-    mockDb.shouldFail = false;
     const res = await fetch(`${baseUrl}/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -56,7 +61,6 @@ describe('POST /login', () => {
   });
 
   it('returns 401 on wrong password', async () => {
-    mockDb.shouldFail = false;
     const res = await fetch(`${baseUrl}/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -67,7 +71,6 @@ describe('POST /login', () => {
   });
 
   it('passes SQL injection payloads safely as bound parameters', async () => {
-    mockDb.shouldFail = false;
     const payload = "' OR '1'='1";
     const res = await fetch(`${baseUrl}/login`, {
       method: 'POST',
@@ -80,14 +83,71 @@ describe('POST /login', () => {
     assert.deepEqual(mockDb.lastParams, [payload]);
   });
 
+  it('uses the parameterized SQL query template without interpolation', async () => {
+    const payload = "' OR '1'='1 --";
+    await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: payload, password: 'any' }),
+    });
+
+    assert.equal(
+      mockDb.lastQuery,
+      'SELECT id, username, password_hash FROM users WHERE username = ? LIMIT 1'
+    );
+    assert.equal(mockDb.lastQuery.includes(payload), false);
+    assert.deepEqual(mockDb.lastParams, [payload]);
+  });
+
   it('returns 400 when username or password is missing or non-string', async () => {
+    const invalidBodies = [
+      { username: { $ne: null }, password: '' },
+      { username: 'alice', password: 123 },
+      { username: ['alice'], password: 'password' },
+      { username: 'alice', password: null },
+    ];
+
+    for (const body of invalidBodies) {
+      const res = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      assert.equal(res.status, 400);
+    }
+  });
+
+  it('returns 400 for whitespace-only username or password', async () => {
+    const invalidBodies = [
+      { username: '   ', password: 'CorrectHorseBatteryStaple' },
+      { username: '\t\n', password: 'CorrectHorseBatteryStaple' },
+      { username: 'alice', password: '   ' },
+    ];
+
+    for (const body of invalidBodies) {
+      const res = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      assert.equal(res.status, 400);
+    }
+  });
+
+  it('trims surrounding whitespace from the username', async () => {
     const res = await fetch(`${baseUrl}/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: { $ne: null }, password: '' }),
+      body: JSON.stringify({
+        username: '  alice  ',
+        password: 'CorrectHorseBatteryStaple',
+      }),
     });
 
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 200);
+    assert.deepEqual(mockDb.lastParams, ['alice']);
   });
 
   it('returns 500 when the database throws an error', async () => {
@@ -99,6 +159,5 @@ describe('POST /login', () => {
     });
 
     assert.equal(res.status, 500);
-    mockDb.shouldFail = false;
   });
 });
