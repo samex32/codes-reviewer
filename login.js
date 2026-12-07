@@ -1,6 +1,11 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
 
+// Keep unknown-user authentication on a bcrypt comparison path. Generate this
+// once at process startup; its cost should match the application's normal hash cost.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('dummy-password-not-used-for-authentication', 10);
+const BCRYPT_HASH_PATTERN = /^\$2[ab]\$(0[4-9]|[12]\d|3[01])\$[./A-Za-z0-9]{53}$/;
+
 function createApp(db) {
   const app = express();
   app.use(express.json());
@@ -20,16 +25,24 @@ function createApp(db) {
         [username.trim()]
       );
 
-      const user = rows && rows[0];
+      if (!Array.isArray(rows)) {
+        throw new TypeError('Database query must return an array');
+      }
 
-      // 3. Compare password hashes safely & return generic 401 on failure
-      // (Avoids leaking whether the username exists)
-      const isValid = user ? await bcrypt.compare(password, user.password_hash) : false;
-      if (!isValid) {
+      const user = rows[0];
+      const hasValidPasswordHash = Boolean(
+        user && typeof user.password_hash === 'string' && BCRYPT_HASH_PATTERN.test(user.password_hash)
+      );
+
+      // Always perform bcrypt work, including for unknown users or malformed hashes,
+      // so those cases do not immediately reveal whether an account exists.
+      const hashToCompare = hasValidPasswordHash ? user.password_hash : DUMMY_PASSWORD_HASH;
+      const passwordMatches = await bcrypt.compare(password, hashToCompare);
+      if (!hasValidPasswordHash || !passwordMatches) {
         return res.status(401).json({ error: 'Invalid credentials.' });
       }
 
-      // 4. Never return password_hash in the response payload
+      // 3. Never return password_hash in the response payload
       return res.status(200).json({
         status: 'ok',
         user: {
@@ -38,7 +51,7 @@ function createApp(db) {
         },
       });
     } catch (err) {
-      // 5. Log the error safely (without req.body.password) and return 500
+      // 4. Log the error safely (without req.body.password) and return 500
       console.error('Login error:', err.message);
       return res.status(500).json({ error: 'Internal server error.' });
     }
